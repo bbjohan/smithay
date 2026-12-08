@@ -184,6 +184,7 @@ struct RendererState {
     elements: IndexMap<Id, ElementState>,
     effects_cache: HashMap<Id, UserDataMap>,
     old_damage: VecDeque<Vec<Rectangle<i32, Physical>>>,
+    spare_damage: Option<Vec<Rectangle<i32, Physical>>>,
     opaque_regions: Vec<Rectangle<i32, Physical>>,
     clear_color: Option<Color32F>,
 }
@@ -735,14 +736,25 @@ impl OutputDamageTracker {
         }
 
         // That is all completely new damage, which we need to store for subsequent renders
-        let mut new_damage = self.damage.clone();
-        new_damage.shrink_to_fit();
+        let new_damage = if let Some(mut spare) = self.last_state.spare_damage.take() {
+            spare.clear();
+            spare.extend_from_slice(&self.damage);
+            spare
+        } else {
+            self.damage.clone()
+        };
 
         // We now add old damage states, if we have an age value
         if age > 0 && self.last_state.old_damage.len() >= age {
             trace!("age of {} recent enough, using old damage", age);
             // We do not need even older states anymore
-            self.last_state.old_damage.truncate(age);
+            while self.last_state.old_damage.len() > age {
+                if let Some(old) = self.last_state.old_damage.pop_back() {
+                    if self.last_state.spare_damage.is_none() {
+                        self.last_state.spare_damage = Some(old);
+                    }
+                }
+            }
             self.damage
                 .extend(self.last_state.old_damage.iter().take(age - 1).flatten().copied());
         } else {
@@ -754,7 +766,13 @@ impl OutputDamageTracker {
             // we still truncate the old damage to prevent growing
             // indefinitely in case we are continuously called with
             // an age of 0
-            self.last_state.old_damage.truncate(MAX_AGE);
+            while self.last_state.old_damage.len() > MAX_AGE {
+                if let Some(old) = self.last_state.old_damage.pop_back() {
+                    if self.last_state.spare_damage.is_none() {
+                        self.last_state.spare_damage = Some(old);
+                    }
+                }
+            }
             // just damage everything, if we have no damage
             self.damage.clear();
             self.damage.push(output_geo);
@@ -835,7 +853,6 @@ impl OutputDamageTracker {
         self.last_state
             .opaque_regions
             .extend(self.opaque_regions.iter().copied());
-        self.last_state.opaque_regions.shrink_to_fit();
         self.last_state.clear_color = clear_color;
 
         element_render_states

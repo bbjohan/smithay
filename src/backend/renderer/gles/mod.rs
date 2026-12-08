@@ -6,6 +6,7 @@
 use core::slice;
 use glam::{Affine2, Mat3, Vec2};
 use std::{
+    cell::RefCell,
     collections::HashMap,
     ffi::{CStr, CString},
     fmt,
@@ -16,7 +17,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex, RwLock, RwLockWriteGuard, TryLockError,
-        atomic::{AtomicBool, AtomicPtr, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering},
         mpsc::{self, Sender},
     },
 };
@@ -177,6 +178,7 @@ enum GlesTargetInternal<'a> {
         texture: GlesTexture,
         sync_lock: RwLockWriteGuard<'a, TextureSync>,
         fbo: ffi::types::GLuint,
+        free_fbos: Rc<RefCell<Vec<ffi::types::GLuint>>>,
         destruction_callback_sender: Sender<CleanupResource>,
     },
     Renderbuffer {
@@ -266,10 +268,24 @@ impl Drop for GlesTargetInternal<'_> {
         match self {
             GlesTargetInternal::Texture {
                 fbo,
+                free_fbos,
                 destruction_callback_sender,
                 ..
             } => {
-                let _ = destruction_callback_sender.send(CleanupResource::FramebufferObject(*fbo));
+                let returned = free_fbos
+                    .try_borrow_mut()
+                    .map(|mut pool| {
+                        if pool.len() < 8 {
+                            pool.push(*fbo);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !returned {
+                    let _ = destruction_callback_sender.send(CleanupResource::FramebufferObject(*fbo));
+                }
             }
             GlesTargetInternal::Renderbuffer { buf, fbo, .. } => {
                 let _ = buf
@@ -411,6 +427,7 @@ pub struct GlesRenderer {
     vertices: Vec<f32>,
     non_opaque_damage: Vec<Rectangle<i32, Physical>>,
     opaque_damage: Vec<Rectangle<i32, Physical>>,
+    free_fbos: Rc<RefCell<Vec<ffi::types::GLuint>>>,
 
     // markers
     _not_send: PhantomData<*mut ()>,
@@ -751,6 +768,7 @@ impl GlesRenderer {
             vertices: Vec::with_capacity(6 * 16),
             non_opaque_damage: Vec::with_capacity(16),
             opaque_damage: Vec::with_capacity(16),
+            free_fbos: Rc::new(RefCell::new(Vec::with_capacity(4))),
 
             debug_flags: DebugFlags::empty(),
             _not_send: PhantomData,
@@ -770,10 +788,17 @@ impl GlesRenderer {
 
         let bind = || {
             let mut sync_lock = texture.0.sync.write().unwrap();
-            let mut fbo = 0;
+            let pooled = self.free_fbos.borrow_mut().pop();
+            let (mut fbo, is_new) = match pooled {
+                Some(fbo) => (fbo, false),
+                None => {
+                    let mut fbo = 0;
+                    unsafe { self.gl.GenFramebuffers(1, &mut fbo as *mut _) };
+                    (fbo, true)
+                }
+            };
             unsafe {
                 sync_lock.wait_for_all(&self.gl);
-                self.gl.GenFramebuffers(1, &mut fbo as *mut _);
                 self.gl.BindFramebuffer(ffi::FRAMEBUFFER, fbo);
 
                 // glFramebufferTexture2D only accepts FRAMEBUFFER on GLES 2.0,
@@ -798,19 +823,22 @@ impl GlesRenderer {
                     );
                 }
 
-                let status = self.gl.CheckFramebufferStatus(ffi::FRAMEBUFFER);
-                self.gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
-
-                if status != ffi::FRAMEBUFFER_COMPLETE {
-                    self.gl.DeleteFramebuffers(1, &mut fbo as *mut _);
-                    return Err(GlesError::FramebufferBindingError);
+                if is_new || texture.0.format.is_none() || cfg!(debug_assertions) {
+                    let status = self.gl.CheckFramebufferStatus(ffi::FRAMEBUFFER);
+                    if status != ffi::FRAMEBUFFER_COMPLETE {
+                        self.gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
+                        self.gl.DeleteFramebuffers(1, &mut fbo as *mut _);
+                        return Err(GlesError::FramebufferBindingError);
+                    }
                 }
+                self.gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
             }
 
             Ok(GlesTarget(GlesTargetInternal::Texture {
                 texture: texture.clone(),
                 sync_lock,
                 destruction_callback_sender: self.gles_cleanup().sender.clone(),
+                free_fbos: self.free_fbos.clone(),
                 fbo,
             }))
         };
@@ -952,6 +980,7 @@ impl ImportMemWl for GlesRenderer {
                             y_inverted: false,
                             size: (width, height).into(),
                             egl_images: None,
+                            filter_state: AtomicU8::new(0),
                             destruction_callback_sender: self.gles_cleanup().sender.clone(),
                         });
                         if let Some(cache) = surface_lock.as_mut() {
@@ -1122,6 +1151,7 @@ impl ImportMem for GlesRenderer {
                 y_inverted: flipped,
                 size,
                 egl_images: None,
+                filter_state: AtomicU8::new(0),
                 destruction_callback_sender: self.gles_cleanup().sender.clone(),
             }
         }));
@@ -1267,6 +1297,7 @@ impl ImportEgl for GlesRenderer {
             y_inverted: egl.y_inverted,
             size: egl.size,
             egl_images: Some(egl.into_images()),
+            filter_state: AtomicU8::new(0),
             destruction_callback_sender: self.gles_cleanup().sender.clone(),
         }));
 
@@ -1317,6 +1348,7 @@ impl ImportDma for GlesRenderer {
                 y_inverted: buffer.y_inverted(),
                 size: buffer.size(),
                 egl_images: Some(vec![image]),
+                filter_state: AtomicU8::new(0),
                 destruction_callback_sender: self.gles_cleanup().sender.clone(),
             }));
             self.dmabuf_cache.insert(buffer.weak(), texture.clone());
@@ -1934,6 +1966,9 @@ impl Drop for GlesRenderer {
                 self.gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
                 self.gl.DeleteProgram(self.solid_program.program);
                 self.gl.DeleteBuffers(self.vbos.len() as i32, self.vbos.as_ptr());
+                for fbo in self.free_fbos.borrow_mut().drain(..) {
+                    self.gl.DeleteFramebuffers(1, &fbo);
+                }
 
                 self.profiler.cleanup(Some(&self.gl));
 
@@ -2987,22 +3022,39 @@ impl GlesFrame<'_, '_> {
                 .scope(gpu_span_location!("render_texture"), gl);
             gl.ActiveTexture(ffi::TEXTURE0);
             gl.BindTexture(target, tex.0.texture);
-            gl.TexParameteri(
-                target,
-                ffi::TEXTURE_MIN_FILTER,
-                match self.renderer.min_filter {
-                    TextureFilter::Nearest => ffi::NEAREST as i32,
-                    TextureFilter::Linear => ffi::LINEAR as i32,
-                },
-            );
-            gl.TexParameteri(
-                target,
-                ffi::TEXTURE_MAG_FILTER,
-                match self.renderer.max_filter {
-                    TextureFilter::Nearest => ffi::NEAREST as i32,
-                    TextureFilter::Linear => ffi::LINEAR as i32,
-                },
-            );
+            let min_code = match self.renderer.min_filter {
+                TextureFilter::Nearest => 1u8,
+                TextureFilter::Linear => 2u8,
+            };
+            let max_code = match self.renderer.max_filter {
+                TextureFilter::Nearest => 1u8,
+                TextureFilter::Linear => 2u8,
+            };
+            let desired_filter = (min_code << 2) | max_code;
+            let prev_filter = tex.0.filter_state.load(Ordering::Relaxed);
+            if prev_filter != desired_filter {
+                if (prev_filter >> 2) != min_code {
+                    gl.TexParameteri(
+                        target,
+                        ffi::TEXTURE_MIN_FILTER,
+                        match self.renderer.min_filter {
+                            TextureFilter::Nearest => ffi::NEAREST as i32,
+                            TextureFilter::Linear => ffi::LINEAR as i32,
+                        },
+                    );
+                }
+                if (prev_filter & 0x3) != max_code {
+                    gl.TexParameteri(
+                        target,
+                        ffi::TEXTURE_MAG_FILTER,
+                        match self.renderer.max_filter {
+                            TextureFilter::Nearest => ffi::NEAREST as i32,
+                            TextureFilter::Linear => ffi::LINEAR as i32,
+                        },
+                    );
+                }
+                tex.0.filter_state.store(desired_filter, Ordering::Relaxed);
+            }
             gl.UseProgram(program.program);
 
             gl.Uniform1i(program.uniform_tex, 0);

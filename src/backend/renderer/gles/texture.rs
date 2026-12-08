@@ -1,7 +1,10 @@
 use ffi::Gles2;
 
 use super::*;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    Arc,
+};
 
 /// A handle to a GLES texture
 ///
@@ -36,6 +39,7 @@ impl GlesTexture {
             y_inverted: false,
             size,
             egl_images: None,
+            filter_state: AtomicU8::new(0),
             destruction_callback_sender: renderer.gles_cleanup().sender.clone(),
         }))
     }
@@ -130,6 +134,7 @@ pub(super) struct GlesTextureInternal {
     pub(super) y_inverted: bool,
     pub(super) size: Size<i32, BufferCoord>,
     pub(super) egl_images: Option<Vec<EGLImage>>,
+    pub(super) filter_state: AtomicU8,
     pub(super) destruction_callback_sender: Sender<CleanupResource>,
 }
 unsafe impl Send for GlesTextureInternal {}
